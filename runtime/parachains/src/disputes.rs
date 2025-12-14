@@ -140,36 +140,7 @@ impl<BlockNumber> SlashingHandler<BlockNumber> for () {
 /// following prioritization:
 ///  1. Prioritize local disputes over remote disputes
 ///  2. Prioritize older disputes over newer disputes
-fn dispute_ordering_compare<T: DisputesHandler<BlockNumber>, BlockNumber: Ord>(
-	a: &DisputeStatementSet,
-	b: &DisputeStatementSet,
-) -> Ordering
-where
-	T: ?Sized,
-{
-	let a_local_block =
-		<T as DisputesHandler<BlockNumber>>::included_state(a.session, a.candidate_hash);
-	let b_local_block =
-		<T as DisputesHandler<BlockNumber>>::included_state(b.session, b.candidate_hash);
-	match (a_local_block, b_local_block) {
-		// Prioritize local disputes over remote disputes.
-		(None, Some(_)) => Ordering::Greater,
-		(Some(_), None) => Ordering::Less,
-		// For local disputes, prioritize those that occur at an earlier height.
-		(Some(a_height), Some(b_height)) =>
-			a_height.cmp(&b_height).then_with(|| a.candidate_hash.cmp(&b.candidate_hash)),
-		// Prioritize earlier remote disputes using session as rough proxy.
-		(None, None) => {
-			let session_ord = a.session.cmp(&b.session);
-			if session_ord == Ordering::Equal {
-				// sort by hash as last resort, to make below dedup work consistently
-				a.candidate_hash.cmp(&b.candidate_hash)
-			} else {
-				session_ord
-			}
-		},
-	}
-}
+
 
 /// Hook into disputes handling.
 ///
@@ -190,12 +161,24 @@ pub trait DisputesHandler<BlockNumber: Ord> {
 	fn deduplicate_and_sort_dispute_data(
 		statement_sets: &mut MultiDisputeStatementSet,
 	) -> Result<(), ()> {
-		// TODO: Consider trade-of to avoid `O(n * log(n))` average lookups of `included_state`
-		// TODO: instead make a single pass and store the values lazily.
-		// TODO: https://github.com/paritytech/polkadot/issues/4527
+		// We want to minimize the amount of storage lookups to `included_state`.
+		// To achieve this we use `sort_by_cached_key` which guarantees that the key extraction
+		// function is called only once per element.
+		#[derive(PartialEq, Eq, PartialOrd, Ord)]
+		enum SortKey<BlockNumber> {
+			Local { height: BlockNumber, hash: CandidateHash },
+			Remote { session: SessionIndex, hash: CandidateHash },
+		}
+
 		let n = statement_sets.len();
 
-		statement_sets.sort_by(dispute_ordering_compare::<Self, BlockNumber>);
+		statement_sets.sort_by_cached_key(|s| {
+			match Self::included_state(s.session, s.candidate_hash) {
+				Some(height) => SortKey::Local { height, hash: s.candidate_hash },
+				None => SortKey::Remote { session: s.session, hash: s.candidate_hash },
+			}
+		});
+
 		statement_sets
 			.dedup_by(|a, b| a.session == b.session && a.candidate_hash == b.candidate_hash);
 
